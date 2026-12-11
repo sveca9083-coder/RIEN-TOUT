@@ -41,6 +41,7 @@ async def connect_optional(name: str, url: str, connect):
         connection = await connect(url)
         logger.info("%s connection established.", name)
         return connection
+
     except Exception:
         logger.exception(
             "%s connection failed. Continuing without it.",
@@ -50,15 +51,6 @@ async def connect_optional(name: str, url: str, connect):
 
 
 def build_application(settings: Settings) -> Application:
-
-    application = (
-        ApplicationBuilder()
-        .token(settings.bot_token)
-        .build()
-    )
-
-    # Make application settings available to all handlers.
-    application.bot_data[SETTINGS_KEY] = settings
 
     async def on_startup(application: Application) -> None:
         application.bot_data[DB_KEY] = await connect_optional(
@@ -84,6 +76,7 @@ def build_application(settings: Settings) -> Application:
             try:
                 await db.close_pool(pool)
                 logger.info("PostgreSQL connection closed.")
+
             except Exception:
                 logger.exception(
                     "Failed to close PostgreSQL connection."
@@ -95,6 +88,7 @@ def build_application(settings: Settings) -> Application:
             try:
                 await cache.close_client(client)
                 logger.info("Redis connection closed.")
+
             except Exception:
                 logger.exception(
                     "Failed to close Redis connection."
@@ -102,8 +96,15 @@ def build_application(settings: Settings) -> Application:
 
         logger.info("RIEN & TOUT bot shutdown completed.")
 
-    application.post_init = on_startup
-    application.post_shutdown = on_shutdown
+    application = (
+        ApplicationBuilder()
+        .token(settings.bot_token)
+        .post_init(on_startup)
+        .post_shutdown(on_shutdown)
+        .build()
+    )
+
+    application.bot_data[SETTINGS_KEY] = settings
 
     register_handlers(application)
     application.add_error_handler(error_handler)
