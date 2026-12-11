@@ -10,6 +10,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     Update,
 )
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -57,6 +58,9 @@ MENU_SEARCH = "🔎 Пошук"
 MENU_IMPORT = "📥 Імпорт"
 MENU_STATS = "📊 Статистика"
 
+USERNAME_PATTERN = re.compile(r"[A-Za-z0-9_]{5,32}")
+MAX_MESSAGE_LENGTH = 4000
+
 
 # =========================================================
 # SETTINGS / ACCESS
@@ -68,8 +72,10 @@ def get_settings(context: ContextTypes.DEFAULT_TYPE):
 
 def get_admin_ids(context: ContextTypes.DEFAULT_TYPE) -> set[int]:
     settings = get_settings(context)
+
     if settings is None:
         return set()
+
     return set(settings.admin_ids)
 
 
@@ -80,15 +86,16 @@ async def require_admin(
     user = update.effective_user
     message = update.effective_message
 
-    if user is None:
+    if user is None or message is None:
         return False
 
-    if message is not None and message.chat.type != "private":
+    if message.chat.type != "private":
         return False
 
     if user.id not in get_admin_ids(context):
-        if message is not None:
-            await message.reply_text("⛔ У тебе немає доступу до адмін-панелі.")
+        await message.reply_text(
+            "⛔ У тебе немає доступу до адмін-панелі."
+        )
         return False
 
     return True
@@ -104,11 +111,17 @@ async def require_callback_admin(
         return False
 
     if query.message is None or query.message.chat.type != "private":
-        await query.answer("⛔ Ця дія доступна лише в особистому чаті.", show_alert=True)
+        await query.answer(
+            "⛔ Ця дія доступна лише в особистому чаті.",
+            show_alert=True,
+        )
         return False
 
     if query.from_user.id not in get_admin_ids(context):
-        await query.answer("⛔ Немає доступу.", show_alert=True)
+        await query.answer(
+            "⛔ Немає доступу.",
+            show_alert=True,
+        )
         return False
 
     return True
@@ -185,18 +198,30 @@ def contact_keyboard(
 def statistics_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("📅 Сьогодні", callback_data="stats:today"),
-            InlineKeyboardButton("📆 Вчора", callback_data="stats:yesterday"),
+            InlineKeyboardButton(
+                "📅 Сьогодні",
+                callback_data="stats:today",
+            ),
+            InlineKeyboardButton(
+                "📆 Вчора",
+                callback_data="stats:yesterday",
+            ),
         ],
         [
-            InlineKeyboardButton("🗓 7 днів", callback_data="stats:week"),
-            InlineKeyboardButton("📈 Увесь час", callback_data="stats:all"),
+            InlineKeyboardButton(
+                "🗓 7 днів",
+                callback_data="stats:week",
+            ),
+            InlineKeyboardButton(
+                "📈 Увесь час",
+                callback_data="stats:all",
+            ),
         ],
     ])
 
 
 # =========================================================
-# START
+# START / COMMANDS
 # =========================================================
 
 async def start(
@@ -233,10 +258,6 @@ async def start(
     )
 
 
-# =========================================================
-# COMMANDS
-# =========================================================
-
 async def set_bot_commands(application: Application) -> None:
     await application.bot.set_my_commands([
         ("start", "Відкрити адмін-панель"),
@@ -252,9 +273,6 @@ async def show_status(
     context: ContextTypes.DEFAULT_TYPE,
     status: str,
 ) -> None:
-    if not await require_admin(update, context):
-        return
-
     message = update.effective_message
     pool = context.bot_data.get(DB_KEY)
 
@@ -262,7 +280,9 @@ async def show_status(
         return
 
     if pool is None:
-        await message.reply_text("⚠️ База даних зараз недоступна.")
+        await message.reply_text(
+            "⚠️ База даних зараз недоступна."
+        )
         return
 
     try:
@@ -273,16 +293,22 @@ async def show_status(
         )
     except Exception:
         logger.exception("Could not load contacts.")
-        await message.reply_text("❌ Не вдалося завантажити контакти.")
+        await message.reply_text(
+            "❌ Не вдалося завантажити контакти."
+        )
         return
 
     title = STATUS_NAMES.get(status, status)
 
     if not contacts:
-        await message.reply_text(f"{title}\n\nПоки тут нікого немає.")
+        await message.reply_text(
+            f"{title}\n\nПоки тут нікого немає."
+        )
         return
 
-    await message.reply_text(f"{title}\n\nЗнайдені контакти:")
+    await message.reply_text(
+        f"{title}\n\nЗнайдені контакти:"
+    )
 
     for contact in contacts:
         username = contact["username"]
@@ -322,6 +348,7 @@ async def menu_button(
         return
 
     message = update.effective_message
+
     if message is None or not message.text:
         return
 
@@ -338,11 +365,18 @@ async def menu_button(
     }
 
     if selected in status_by_menu:
-        await show_status(update, context, status_by_menu[selected])
+        await show_status(
+            update,
+            context,
+            status_by_menu[selected],
+        )
+
     elif selected == MENU_SEARCH:
         await search_start(update, context)
+
     elif selected == MENU_IMPORT:
         await import_start(update, context)
+
     elif selected == MENU_STATS:
         await statistics(update, context)
 
@@ -363,23 +397,43 @@ async def contact_callback(
     if not await require_callback_admin(update, context):
         return
 
+    answered = False
+
+    async def answer(
+        text: str | None = None,
+        show_alert: bool = False,
+    ) -> None:
+        nonlocal answered
+
+        if answered:
+            return
+
+        answered = True
+        await query.answer(
+            text=text,
+            show_alert=show_alert,
+        )
+
     pool = context.bot_data.get(DB_KEY)
+
     if pool is None:
-        await query.answer("⚠️ База даних недоступна.", show_alert=True)
+        await answer(
+            "⚠️ База даних недоступна.",
+            show_alert=True,
+        )
         return
 
     try:
         action, raw_id = (query.data or "").split(":", 1)
         contact_id = int(raw_id)
-    except (ValueError, AttributeError):
-        await query.answer("❌ Некоректна команда.", show_alert=True)
-        return
 
-    try:
         contact = await db.get_contact(pool, contact_id)
 
         if contact is None:
-            await query.answer("Контакт не знайдено.", show_alert=True)
+            await answer(
+                "Контакт не знайдено.",
+                show_alert=True,
+            )
             return
 
         admin_id = query.from_user.id
@@ -388,56 +442,78 @@ async def contact_callback(
 
         if action == "claim":
             if current_status == STATUS_NOT_WORKING:
-                await query.answer(
+                await answer(
                     "Цей контакт позначений як не робочий.",
                     show_alert=True,
                 )
                 return
 
             if claimed_by not in (None, admin_id):
-                admin_name = await db.get_admin_display_name(pool, claimed_by)
-                await query.answer(
+                admin_name = await db.get_admin_display_name(
+                    pool,
+                    claimed_by,
+                )
+                await answer(
                     f"Контакт уже закріплений за {admin_name}.",
                     show_alert=True,
                 )
                 return
 
-            success = await db.claim_contact(pool, contact_id, admin_id)
+            success = await db.claim_contact(
+                pool,
+                contact_id,
+                admin_id,
+            )
+
             if success:
-                await query.answer("🔒 Контакт закріплено за тобою.")
+                await answer("🔒 Контакт закріплено за тобою.")
             else:
-                await query.answer(
-                    "Не вдалося закріпити контакт. Можливо, його вже взяли.",
+                await answer(
+                    "Не вдалося закріпити контакт. "
+                    "Можливо, його вже взяли.",
                     show_alert=True,
                 )
             return
 
         if action == "return_new":
             if current_status != STATUS_NOT_WORKING:
-                await query.answer("Контакт уже не в цій категорії.")
+                await answer("Контакт уже не в цій категорії.")
                 return
 
-            success = await db.return_to_new(pool, contact_id, admin_id)
+            success = await db.return_to_new(
+                pool,
+                contact_id,
+                admin_id,
+            )
+
             if not success:
-                await query.answer("Не вдалося повернути контакт.", show_alert=True)
+                await answer(
+                    "Не вдалося повернути контакт.",
+                    show_alert=True,
+                )
                 return
 
-            await query.answer("Контакт повернуто в нові.")
+            await answer("Контакт повернуто в нові.")
+
             await query.edit_message_text(
-                f"👤 @{contact['username']}\n\n📌 Статус: 🆕 Нові"
+                f"👤 @{contact['username']}\n\n"
+                "📌 Статус: 🆕 Нові"
             )
             return
 
         if current_status == STATUS_NOT_WORKING:
-            await query.answer(
+            await answer(
                 "Спочатку поверни контакт у категорію «Нові».",
                 show_alert=True,
             )
             return
 
         if claimed_by not in (None, admin_id):
-            admin_name = await db.get_admin_display_name(pool, claimed_by)
-            await query.answer(
+            admin_name = await db.get_admin_display_name(
+                pool,
+                claimed_by,
+            )
+            await answer(
                 f"Контакт обробляє {admin_name}.",
                 show_alert=True,
             )
@@ -445,18 +521,30 @@ async def contact_callback(
 
         if action == "under16":
             context.user_data["waiting_age"] = contact_id
-            await query.answer()
+
+            await answer()
+
             await query.message.reply_text(
-                f"🔞 Введи вік користувача @{contact['username']}.\n\n"
+                f"🔞 Введи вік користувача "
+                f"@{contact['username']}.\n\n"
                 "Надішли лише число, наприклад: 15"
             )
             return
 
         if action == "no_reply":
-            success = await db.set_no_reply(pool, contact_id, admin_id)
+            success = await db.set_no_reply(
+                pool,
+                contact_id,
+                admin_id,
+            )
+
             if not success:
-                await query.answer("Не вдалося оновити статус.", show_alert=True)
+                await answer(
+                    "Не вдалося оновити статус.",
+                    show_alert=True,
+                )
                 return
+
             new_text = (
                 f"👤 @{contact['username']}\n\n"
                 "📌 Статус: ⏳ Не відповідає\n"
@@ -465,13 +553,26 @@ async def contact_callback(
 
         elif action == "refused":
             success = await db.update_status(
-                pool, contact_id, STATUS_REFUSED, admin_id
+                pool,
+                contact_id,
+                STATUS_REFUSED,
+                admin_id,
             )
+
             if not success:
-                await query.answer("Не вдалося оновити статус.", show_alert=True)
+                await answer(
+                    "Не вдалося оновити статус.",
+                    show_alert=True,
+                )
                 return
+
             if claimed_by == admin_id:
-                await db.release_contact(pool, contact_id, admin_id)
+                await db.release_contact(
+                    pool,
+                    contact_id,
+                    admin_id,
+                )
+
             new_text = (
                 f"👤 @{contact['username']}\n\n"
                 "📌 Статус: 🚫 Відмова"
@@ -479,44 +580,77 @@ async def contact_callback(
 
         elif action == "joined":
             success = await db.update_status(
-                pool, contact_id, STATUS_JOINED, admin_id
+                pool,
+                contact_id,
+                STATUS_JOINED,
+                admin_id,
             )
+
             if not success:
-                await query.answer("Не вдалося оновити статус.", show_alert=True)
+                await answer(
+                    "Не вдалося оновити статус.",
+                    show_alert=True,
+                )
                 return
+
             if claimed_by == admin_id:
-                await db.release_contact(pool, contact_id, admin_id)
+                await db.release_contact(
+                    pool,
+                    contact_id,
+                    admin_id,
+                )
+
             new_text = (
                 f"👤 @{contact['username']}\n\n"
                 "📌 Статус: ✅ Приєдналася"
             )
 
         elif action == "not_working":
-            success = await db.set_not_working(pool, contact_id, admin_id)
+            success = await db.set_not_working(
+                pool,
+                contact_id,
+                admin_id,
+            )
+
             if not success:
-                await query.answer("Не вдалося оновити статус.", show_alert=True)
+                await answer(
+                    "Не вдалося оновити статус.",
+                    show_alert=True,
+                )
                 return
+
+            if claimed_by == admin_id:
+                await db.release_contact(
+                    pool,
+                    contact_id,
+                    admin_id,
+                )
+
             new_text = (
                 f"👤 @{contact['username']}\n\n"
                 "📌 Статус: ⛔ Не робочий"
             )
 
         else:
-            await query.answer("Невідома дія.", show_alert=True)
+            await answer(
+                "Невідома дія.",
+                show_alert=True,
+            )
             return
 
-        await query.answer("Готово.")
+        await answer("Готово.")
         await query.edit_message_text(new_text)
 
     except Exception:
         logger.exception("Contact callback failed.")
+
         try:
-            await query.answer(
+            await answer(
                 "❌ Сталася помилка. Спробуй ще раз.",
                 show_alert=True,
             )
         except Exception:
-            pass
+            logger.exception("Could not answer contact callback.")
 
 
 # =========================================================
@@ -529,33 +663,46 @@ async def handle_age_input(
 ) -> bool:
     message = update.effective_message
     pool = context.bot_data.get(DB_KEY)
-
     contact_id = context.user_data.get("waiting_age")
 
-    if message is None or pool is None or contact_id is None:
+    if message is None or contact_id is None:
         return False
 
+    if pool is None:
+        await message.reply_text(
+            "⚠️ База даних недоступна."
+        )
+        return True
+
     if not message.text:
-        await message.reply_text("Надішли вік цифрами.")
+        await message.reply_text(
+            "Надішли вік цифрами."
+        )
         return True
 
     raw_age = message.text.strip()
 
     if not raw_age.isdigit():
-        await message.reply_text("❌ Введи лише цифри. Наприклад: 15")
+        await message.reply_text(
+            "❌ Введи лише цифри. Наприклад: 15"
+        )
         return True
 
     age = int(raw_age)
 
     if age < 1 or age > 120:
-        await message.reply_text("❌ Вкажи коректний вік.")
+        await message.reply_text(
+            "❌ Вкажи коректний вік."
+        )
         return True
 
     contact = await db.get_contact(pool, contact_id)
 
     if contact is None:
         context.user_data.pop("waiting_age", None)
-        await message.reply_text("❌ Контакт не знайдено.")
+        await message.reply_text(
+            "❌ Контакт не знайдено."
+        )
         return True
 
     if age < 16:
@@ -563,18 +710,28 @@ async def handle_age_input(
         result = "🔞 Немає 16"
     else:
         status = STATUS_NO_REPLY
-        result = "⏳ Не відповідає\n⏰ Таймер 48 годин запущено."
+        result = (
+            "⏳ Не відповідає\n"
+            "⏰ Таймер 48 годин запущено."
+        )
+
+    user = update.effective_user
+
+    if user is None:
+        return True
 
     success = await db.set_age_and_status(
         pool,
         contact_id,
         age,
         status,
-        update.effective_user.id,
+        user.id,
     )
 
     if not success:
-        await message.reply_text("❌ Не вдалося зберегти вік і статус.")
+        await message.reply_text(
+            "❌ Не вдалося зберегти вік і статус."
+        )
         return True
 
     context.user_data.pop("waiting_age", None)
@@ -584,6 +741,7 @@ async def handle_age_input(
         f"🎂 Вік: {age}\n"
         f"📌 Статус: {result}"
     )
+
     return True
 
 
@@ -595,16 +753,17 @@ async def search_start(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-    if not await require_admin(update, context):
-        return
-
     message = update.effective_message
+
     if message is None:
         return
 
+    context.user_data.pop("waiting_age", None)
     context.user_data["mode"] = "search"
+
     await message.reply_text(
-        "🔎 Надішли username для пошуку.\n\nНаприклад: @username"
+        "🔎 Надішли username для пошуку.\n\n"
+        "Наприклад: @username"
     )
 
 
@@ -615,28 +774,49 @@ async def search_user(
     message = update.effective_message
     pool = context.bot_data.get(DB_KEY)
 
-    if message is None or pool is None or not message.text:
+    if message is None or not message.text:
+        return
+
+    if pool is None:
+        await message.reply_text(
+            "⚠️ База даних недоступна."
+        )
         return
 
     username = message.text.strip().lstrip("@")
 
-    if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
-        await message.reply_text("❌ Перевір username і спробуй ще раз.")
+    if not USERNAME_PATTERN.fullmatch(username):
+        await message.reply_text(
+            "❌ Перевір username і спробуй ще раз."
+        )
         return
 
-    contact = await db.get_contact_by_username(pool, username)
+    try:
+        contact = await db.get_contact_by_username(
+            pool,
+            username,
+        )
+    except Exception:
+        logger.exception("Contact search failed.")
+        await message.reply_text(
+            "❌ Не вдалося виконати пошук."
+        )
+        return
+
     context.user_data.pop("mode", None)
 
     if contact is None:
         await message.reply_text(
-            f"🔎 @{username}\n\n❌ Користувача не знайдено."
+            f"🔎 @{username}\n\n"
+            "❌ Користувача не знайдено."
         )
         return
 
     text = (
         "🔎 Знайдено контакт\n\n"
         f"👤 @{contact['username']}\n"
-        f"📌 Статус: {STATUS_NAMES.get(contact['status'], contact['status'])}"
+        f"📌 Статус: "
+        f"{STATUS_NAMES.get(contact['status'], contact['status'])}"
     )
 
     if contact["age"] is not None:
@@ -654,7 +834,10 @@ async def search_user(
 
     await message.reply_text(
         text,
-        reply_markup=contact_keyboard(contact["id"], contact["status"]),
+        reply_markup=contact_keyboard(
+            contact["id"],
+            contact["status"],
+        ),
     )
 
 
@@ -666,14 +849,14 @@ async def import_start(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-    if not await require_admin(update, context):
-        return
-
     message = update.effective_message
+
     if message is None:
         return
 
+    context.user_data.pop("waiting_age", None)
     context.user_data["mode"] = "import"
+
     await message.reply_text(
         "📥 Надішли username — кожен з нового рядка:\n\n"
         "@user1\n"
@@ -689,7 +872,13 @@ async def import_users(
     message = update.effective_message
     pool = context.bot_data.get(DB_KEY)
 
-    if message is None or pool is None or not message.text:
+    if message is None or not message.text:
+        return
+
+    if pool is None:
+        await message.reply_text(
+            "⚠️ База даних недоступна."
+        )
         return
 
     usernames = []
@@ -702,11 +891,12 @@ async def import_users(
         if not username:
             continue
 
-        if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+        if not USERNAME_PATTERN.fullmatch(username):
             invalid += 1
             continue
 
         normalized = username.lower()
+
         if normalized not in seen:
             seen.add(normalized)
             usernames.append(username)
@@ -716,7 +906,10 @@ async def import_users(
 
     for username in usernames:
         try:
-            existing = await db.get_contact_by_username(pool, username)
+            existing = await db.get_contact_by_username(
+                pool,
+                username,
+            )
 
             if existing is not None:
                 skipped += 1
@@ -735,7 +928,10 @@ async def import_users(
                 skipped += 1
 
         except Exception:
-            logger.exception("Could not import username %s.", username)
+            logger.exception(
+                "Could not import username %s.",
+                username,
+            )
             skipped += 1
 
     context.user_data.pop("mode", None)
@@ -761,22 +957,24 @@ def period_name(period: str) -> str:
     }.get(period, "📈 За весь час")
 
 
-async def build_statistics_text(pool, period: str = "all") -> str:
+async def build_statistics_text(
+    pool,
+    period: str = "all",
+) -> str:
     total = await db.count_contacts(pool)
 
     status_counts = {}
-    for status in (
-        STATUS_NEW,
-        STATUS_NO_REPLY,
-        STATUS_REFUSED,
-        STATUS_UNDER_16,
-        STATUS_JOINED,
-        STATUS_LEFT,
-        STATUS_NOT_WORKING,
-    ):
-        status_counts[status] = await db.count_by_status(pool, status)
 
-    admin_stats = await db.get_admin_statistics(pool, period=period)
+    for status in STATUS_NAMES:
+        status_counts[status] = await db.count_by_status(
+            pool,
+            status,
+        )
+
+    admin_stats = await db.get_admin_statistics(
+        pool,
+        period=period,
+    )
 
     lines = [
         "📊 Статистика 𝗥𝗜𝗘𝗡 & 𝗧𝗢𝗨𝗧",
@@ -786,12 +984,19 @@ async def build_statistics_text(pool, period: str = "all") -> str:
     ]
 
     for status, name in STATUS_NAMES.items():
-        lines.append(f"{name}: {status_counts[status]}")
+        lines.append(
+            f"{name}: {status_counts[status]}"
+        )
 
-    lines.extend(["", f"👮 Звіт по адмінах — {period_name(period)}"])
+    lines.extend([
+        "",
+        f"👮 Звіт по адмінах — {period_name(period)}",
+    ])
 
     if not admin_stats:
-        lines.append("\nЗа цей період дій адмінів немає.")
+        lines.append(
+            "\nЗа цей період дій адмінів немає."
+        )
     else:
         for admin in admin_stats:
             if admin["username"]:
@@ -820,9 +1025,6 @@ async def statistics(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ) -> None:
-    if not await require_admin(update, context):
-        return
-
     message = update.effective_message
     pool = context.bot_data.get(DB_KEY)
 
@@ -830,18 +1032,24 @@ async def statistics(
         return
 
     if pool is None:
-        await message.reply_text("⚠️ База даних недоступна.")
+        await message.reply_text(
+            "⚠️ База даних недоступна."
+        )
         return
 
     try:
         text = await build_statistics_text(pool, "all")
+
         await message.reply_text(
-            text[:4000],
+            text[:MAX_MESSAGE_LENGTH],
             reply_markup=statistics_keyboard(),
         )
+
     except Exception:
         logger.exception("Statistics generation failed.")
-        await message.reply_text("❌ Не вдалося отримати статистику.")
+        await message.reply_text(
+            "❌ Не вдалося отримати статистику."
+        )
 
 
 async def statistics_callback(
@@ -856,34 +1064,74 @@ async def statistics_callback(
     if not await require_callback_admin(update, context):
         return
 
+    answered = False
+
+    async def answer(
+        text: str | None = None,
+        show_alert: bool = False,
+    ) -> None:
+        nonlocal answered
+
+        if answered:
+            return
+
+        answered = True
+
+        await query.answer(
+            text=text,
+            show_alert=show_alert,
+        )
+
     pool = context.bot_data.get(DB_KEY)
+
     if pool is None:
-        await query.answer("⚠️ База даних недоступна.", show_alert=True)
+        await answer(
+            "⚠️ База даних недоступна.",
+            show_alert=True,
+        )
         return
 
     try:
         _, period = (query.data or "").split(":", 1)
     except ValueError:
-        await query.answer("❌ Некоректний період.", show_alert=True)
+        await answer(
+            "❌ Некоректний період.",
+            show_alert=True,
+        )
         return
 
     if period not in {"today", "yesterday", "week", "all"}:
-        await query.answer("❌ Невідомий період.", show_alert=True)
+        await answer(
+            "❌ Невідомий період.",
+            show_alert=True,
+        )
         return
 
     try:
-        text = await build_statistics_text(pool, period)
-        await query.answer()
+        text = await build_statistics_text(
+            pool,
+            period,
+        )
+
+        await answer()
+
         await query.edit_message_text(
-            text[:4000],
+            text[:MAX_MESSAGE_LENGTH],
             reply_markup=statistics_keyboard(),
         )
+
     except Exception:
         logger.exception("Statistics callback failed.")
+
         try:
-            await query.answer("❌ Не вдалося оновити статистику.", show_alert=True)
+            await answer(
+                "❌ Не вдалося оновити статистику.",
+                show_alert=True,
+            )
         except Exception:
-            pass
+            logger.exception(
+                "Could not answer statistics callback."
+            )
 
 
 # =========================================================
@@ -904,6 +1152,7 @@ async def text_router(
 
     if mode == "search":
         await search_user(update, context)
+
     elif mode == "import":
         await import_users(update, context)
 
@@ -911,6 +1160,18 @@ async def text_router(
 # =========================================================
 # GROUP JOIN / LEAVE + IRIS WELCOME
 # =========================================================
+
+def is_member_status(member) -> bool:
+    """Check whether a Telegram chat member currently belongs to the group."""
+
+    if member.status in {"member", "administrator", "creator"}:
+        return True
+
+    if member.status == "restricted":
+        return bool(getattr(member, "is_member", False))
+
+    return False
+
 
 async def chat_member_update(
     update: Update,
@@ -922,29 +1183,35 @@ async def chat_member_update(
         return
 
     settings = get_settings(context)
+
     if settings is None or settings.target_chat_id is None:
         return
 
     if member_update.chat.id != settings.target_chat_id:
         return
 
-    old_status = member_update.old_chat_member.status
-    new_status = member_update.new_chat_member.status
-
-    joined_statuses = {"member", "administrator", "creator"}
-    left_statuses = {"left", "kicked"}
-
     user = member_update.new_chat_member.user
 
     if user is None or user.is_bot:
         return
 
+    old_is_member = is_member_status(
+        member_update.old_chat_member
+    )
+    new_is_member = is_member_status(
+        member_update.new_chat_member
+    )
+
     pool = context.bot_data.get(DB_KEY)
 
-    try:
-        if new_status in joined_statuses and old_status not in joined_statuses:
-            if pool is not None:
-                contact = await db.get_contact_by_telegram_id(pool, user.id)
+    # A user has joined the configured group.
+    if new_is_member and not old_is_member:
+        if pool is not None:
+            try:
+                contact = await db.get_contact_by_telegram_id(
+                    pool,
+                    user.id,
+                )
 
                 if contact is None and user.username:
                     contact = await db.get_contact_by_username(
@@ -960,7 +1227,7 @@ async def chat_member_update(
                     )
 
                 if contact is not None:
-                    await db.update_telegram_user(
+                    updated_contact = await db.update_telegram_user(
                         pool,
                         contact["id"],
                         telegram_id=user.id,
@@ -968,35 +1235,51 @@ async def chat_member_update(
                         first_name=user.first_name,
                     )
 
-                    await db.update_status(
-                        pool,
-                        contact["id"],
-                        STATUS_JOINED,
-                        admin_id=None,
-                        note="Automatic group join detection",
-                    )
-
-                    if contact["claimed_by"] is not None:
-                        await db.release_contact(
+                    if updated_contact is not None:
+                        await db.update_status(
                             pool,
                             contact["id"],
-                            contact["claimed_by"],
+                            STATUS_JOINED,
+                            admin_id=None,
+                            note="Automatic group join detection",
                         )
 
-            welcome = settings.welcome_text
-            try:
-                await context.bot.send_message(
-                    chat_id=member_update.chat.id,
-                    text=welcome,
-                )
+                        if contact["claimed_by"] is not None:
+                            await db.release_contact(
+                                pool,
+                                contact["id"],
+                                contact["claimed_by"],
+                            )
+
             except Exception:
-                logger.exception("Could not send Iris welcome message.")
+                logger.exception(
+                    "Could not save joined member %s.",
+                    user.id,
+                )
 
-        elif new_status in left_statuses and old_status not in left_statuses:
-            if pool is None:
-                return
+        # Welcome message is independent of database availability.
+        welcome = settings.welcome_text
 
-            contact = await db.get_contact_by_telegram_id(pool, user.id)
+        try:
+            await context.bot.send_message(
+                chat_id=member_update.chat.id,
+                text=welcome,
+            )
+        except TelegramError:
+            logger.exception(
+                "Could not send Iris welcome message."
+            )
+
+    # A user has left or been removed from the group.
+    elif old_is_member and not new_is_member:
+        if pool is None:
+            return
+
+        try:
+            contact = await db.get_contact_by_telegram_id(
+                pool,
+                user.id,
+            )
 
             if contact is None and user.username:
                 contact = await db.get_contact_by_username(
@@ -1007,13 +1290,16 @@ async def chat_member_update(
             if contact is None:
                 return
 
-            await db.update_telegram_user(
+            updated_contact = await db.update_telegram_user(
                 pool,
                 contact["id"],
                 telegram_id=user.id,
                 username=user.username,
                 first_name=user.first_name,
             )
+
+            if updated_contact is None:
+                return
 
             await db.update_status(
                 pool,
@@ -1030,11 +1316,11 @@ async def chat_member_update(
                     contact["claimed_by"],
                 )
 
-    except Exception:
-        logger.exception(
-            "Could not process group membership update for user %s.",
-            user.id,
-        )
+        except Exception:
+            logger.exception(
+                "Could not process group leave for user %s.",
+                user.id,
+            )
 
 
 # =========================================================
@@ -1053,10 +1339,15 @@ async def expiration_job(
         count = await db.return_expired_no_reply(pool)
 
         if count:
-            logger.info("Returned %s expired contacts to the new queue.", count)
+            logger.info(
+                "Returned %s expired contacts to the new queue.",
+                count,
+            )
 
     except Exception:
-        logger.exception("48-hour expiration job failed.")
+        logger.exception(
+            "48-hour expiration job failed."
+        )
 
 
 # =========================================================
@@ -1078,7 +1369,9 @@ async def error_handler(
 # =========================================================
 
 def register_handlers(application: Application) -> None:
-    application.add_handler(CommandHandler("start", start))
+    application.add_handler(
+        CommandHandler("start", start)
+    )
 
     application.add_handler(
         ChatMemberHandler(
@@ -1097,7 +1390,10 @@ def register_handlers(application: Application) -> None:
     application.add_handler(
         CallbackQueryHandler(
             contact_callback,
-            pattern=r"^(claim|no_reply|refused|under16|joined|not_working|return_new):\d+$",
+            pattern=(
+                r"^(claim|no_reply|refused|under16|joined|"
+                r"not_working|return_new):\d+$"
+            ),
         )
     )
 
@@ -1116,7 +1412,9 @@ def register_handlers(application: Application) -> None:
 
     application.add_handler(
         MessageHandler(
-            filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND,
+            filters.ChatType.PRIVATE
+            & filters.TEXT
+            & ~filters.COMMAND,
             text_router,
         )
     )
@@ -1126,4 +1424,9 @@ def register_handlers(application: Application) -> None:
             expiration_job,
             interval=300,
             first=10,
+        )
+    else:
+        logger.warning(
+            "JobQueue is unavailable. "
+            "The 48-hour expiration timer will not run."
         )
