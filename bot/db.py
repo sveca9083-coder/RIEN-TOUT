@@ -1,9 +1,11 @@
-"""PostgreSQL database layer for DILEVA Base."""
+
+"""PostgreSQL database layer for RIEN & TOUT."""
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import asyncpg
+
 
 logger = logging.getLogger(__name__)
 
@@ -85,16 +87,20 @@ ALTER TABLE contacts
 
 ALTER TABLE contacts
     ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ NOT NULL DEFAULT now();
+
+CREATE UNIQUE INDEX IF NOT EXISTS contacts_telegram_id_unique
+    ON contacts (telegram_id)
+    WHERE telegram_id IS NOT NULL;
 """
 
 
 CREATE_ACTIONS_TABLE = """
 CREATE TABLE IF NOT EXISTS actions (
     id BIGSERIAL PRIMARY KEY,
-    contact_id BIGINT NOT NULL,
+    contact_id BIGINT,
     telegram_id BIGINT,
     admin_id BIGINT,
-    action TEXT NOT NULL,
+    action TEXT,
     old_status TEXT,
     new_status TEXT,
     note TEXT,
@@ -142,8 +148,18 @@ ALTER TABLE actions
 """
 
 
+CREATE_USERS_TABLE = """
+CREATE TABLE IF NOT EXISTS users (
+    telegram_id BIGINT PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+
 async def create_pool(dsn: str) -> asyncpg.Pool:
-    """Open PostgreSQL connection pool and initialize DILEVA tables."""
+    """Create PostgreSQL pool and initialize database tables."""
 
     pool = await asyncpg.create_pool(
         dsn,
@@ -152,21 +168,30 @@ async def create_pool(dsn: str) -> asyncpg.Pool:
         command_timeout=COMMAND_TIMEOUT,
     )
 
-    async with pool.acquire() as conn:
-        await conn.execute(CREATE_CONTACTS_TABLE)
-        await conn.execute(ALTER_CONTACTS_TABLE)
+    try:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(CREATE_CONTACTS_TABLE)
+                await conn.execute(ALTER_CONTACTS_TABLE)
 
-        await conn.execute(CREATE_ACTIONS_TABLE)
-        await conn.execute(ALTER_ACTIONS_TABLE)
+                await conn.execute(CREATE_ACTIONS_TABLE)
+                await conn.execute(ALTER_ACTIONS_TABLE)
 
-    logger.info("PostgreSQL pool ready.")
+                await conn.execute(CREATE_USERS_TABLE)
+
+        logger.info("RIEN & TOUT PostgreSQL database is ready.")
+
+    except Exception:
+        await pool.close()
+        logger.exception("Database initialization failed.")
+        raise
 
     return pool
 
 
-# =========================
+# ==================================================
 # CONTACTS
-# =========================
+# ==================================================
 
 async def add_contact(
     pool: asyncpg.Pool,
@@ -174,7 +199,7 @@ async def add_contact(
     added_by: int | None = None,
     source: str | None = None,
 ):
-    """Add a username to DILEVA Base."""
+    """Add a contact or return the existing contact."""
 
     username = username.strip().lstrip("@")
 
@@ -227,7 +252,7 @@ async def get_contact_by_username(
     pool: asyncpg.Pool,
     username: str,
 ):
-    """Find contact by username."""
+    """Find contact by normalized username."""
 
     username = username.strip().lstrip("@").lower()
 
@@ -245,7 +270,7 @@ async def get_contact_by_telegram_id(
     pool: asyncpg.Pool,
     telegram_id: int,
 ):
-    """Find contact by Telegram ID."""
+    """Find contact by Telegram user ID."""
 
     return await pool.fetchrow(
         """
@@ -264,40 +289,78 @@ async def update_telegram_user(
     username: str | None = None,
     first_name: str | None = None,
 ):
-    """Save Telegram information for a contact."""
+    """Save Telegram user information for a contact."""
 
-    normalized_username = None
-
-    if username:
-        normalized_username = (
-            username.strip().lstrip("@").lower()
-        )
-
-    return await pool.fetchrow(
-        """
-        UPDATE contacts
-        SET
-            telegram_id = $1,
-            username = COALESCE(NULLIF($2, ''), username),
-            username_normalized = COALESCE(
-                $3,
-                username_normalized
-            ),
-            first_name = COALESCE(
-                $4,
-                first_name
-            ),
-            last_seen = now(),
-            updated_at = now()
-        WHERE id = $5
-        RETURNING *;
-        """,
-        telegram_id,
-        username,
-        normalized_username,
-        first_name,
-        contact_id,
+    clean_username = (
+        username.strip().lstrip("@")
+        if username
+        else None
     )
+
+    normalized_username = (
+        clean_username.lower()
+        if clean_username
+        else None
+    )
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            contact = await conn.fetchrow(
+                """
+                SELECT id
+                FROM contacts
+                WHERE id = $1
+                FOR UPDATE;
+                """,
+                contact_id,
+            )
+
+            if contact is None:
+                return None
+
+            if normalized_username:
+                conflict = await conn.fetchval(
+                    """
+                    SELECT id
+                    FROM contacts
+                    WHERE username_normalized = $1
+                      AND id != $2;
+                    """,
+                    normalized_username,
+                    contact_id,
+                )
+
+                if conflict is not None:
+                    logger.warning(
+                        "Username %s already belongs to contact %s.",
+                        clean_username,
+                        conflict,
+                    )
+                    clean_username = None
+                    normalized_username = None
+
+            return await conn.fetchrow(
+                """
+                UPDATE contacts
+                SET
+                    telegram_id = $1,
+                    username = COALESCE($2, username),
+                    username_normalized = COALESCE(
+                        $3,
+                        username_normalized
+                    ),
+                    first_name = COALESCE($4, first_name),
+                    last_seen = now(),
+                    updated_at = now()
+                WHERE id = $5
+                RETURNING *;
+                """,
+                telegram_id,
+                clean_username,
+                normalized_username,
+                first_name,
+                contact_id,
+            )
 
 
 async def get_contacts_by_status(
@@ -305,14 +368,16 @@ async def get_contacts_by_status(
     status: str,
     limit: int = 50,
 ):
-    """Return contacts with a specific status."""
+    """Return contacts belonging to a status."""
+
+    limit = max(1, min(limit, 200))
 
     return await pool.fetch(
         """
         SELECT *
         FROM contacts
         WHERE status = $1
-        ORDER BY created_at DESC
+        ORDER BY created_at DESC, id DESC
         LIMIT $2;
         """,
         status,
@@ -320,15 +385,49 @@ async def get_contacts_by_status(
     )
 
 
-# =========================
-# ADMIN DISPLAY NAME
-# =========================
+# ==================================================
+# USERS
+# ==================================================
+
+async def upsert_user(
+    pool: asyncpg.Pool,
+    telegram_id: int,
+    username: str | None,
+    first_name: str | None,
+) -> bool:
+    """Insert or update a Telegram user."""
+
+    result = await pool.fetchrow(
+        """
+        INSERT INTO users (
+            telegram_id,
+            username,
+            first_name,
+            last_seen
+        )
+        VALUES ($1, $2, $3, now())
+
+        ON CONFLICT (telegram_id)
+        DO UPDATE SET
+            username = EXCLUDED.username,
+            first_name = EXCLUDED.first_name,
+            last_seen = now()
+
+        RETURNING (xmax = 0) AS is_new;
+        """,
+        telegram_id,
+        username,
+        first_name,
+    )
+
+    return bool(result["is_new"])
+
 
 async def get_admin_display_name(
     pool: asyncpg.Pool,
     admin_id: int | None,
 ) -> str:
-    """Return a readable admin name."""
+    """Return readable administrator name."""
 
     if admin_id is None:
         return "неизвестный админ"
@@ -354,9 +453,9 @@ async def get_admin_display_name(
     return f"ID {admin_id}"
 
 
-# =========================
+# ==================================================
 # ACTION LOG
-# =========================
+# ==================================================
 
 async def _log_action(
     pool: asyncpg.Pool,
@@ -366,14 +465,13 @@ async def _log_action(
     old_status: str | None = None,
     new_status: str | None = None,
     note: str | None = None,
-):
-    """Write an action to the actions table."""
+) -> None:
+    """Write an action to the history table."""
 
     await pool.execute(
         """
         INSERT INTO actions (
             contact_id,
-            telegram_id,
             admin_id,
             action,
             old_status,
@@ -381,16 +479,7 @@ async def _log_action(
             note,
             created_at
         )
-        VALUES (
-            $1,
-            NULL,
-            $2,
-            $3,
-            $4,
-            $5,
-            $6,
-            now()
-        );
+        VALUES ($1, $2, $3, $4, $5, $6, now());
         """,
         contact_id,
         admin_id,
@@ -401,9 +490,9 @@ async def _log_action(
     )
 
 
-# =========================
+# ==================================================
 # STATUS
-# =========================
+# ==================================================
 
 async def update_status(
     pool: asyncpg.Pool,
@@ -412,20 +501,24 @@ async def update_status(
     admin_id: int | None = None,
     note: str | None = None,
 ) -> bool:
-    """Change contact status and save the action."""
-
-    contact = await get_contact(
-        pool,
-        contact_id,
-    )
-
-    if contact is None:
-        return False
-
-    old_status = contact["status"]
+    """Change contact status and record the action atomically."""
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            contact = await conn.fetchrow(
+                """
+                SELECT status
+                FROM contacts
+                WHERE id = $1
+                FOR UPDATE;
+                """,
+                contact_id,
+            )
+
+            if contact is None:
+                return False
+
+            old_status = contact["status"]
 
             await conn.execute(
                 """
@@ -443,24 +536,13 @@ async def update_status(
                 """
                 INSERT INTO actions (
                     contact_id,
-                    telegram_id,
                     admin_id,
                     action,
                     old_status,
                     new_status,
-                    note,
-                    created_at
+                    note
                 )
-                VALUES (
-                    $1,
-                    NULL,
-                    $2,
-                    'status_change',
-                    $3,
-                    $4,
-                    $5,
-                    now()
-                );
+                VALUES ($1, $2, 'status_change', $3, $4, $5);
                 """,
                 contact_id,
                 admin_id,
@@ -477,25 +559,26 @@ async def set_no_reply(
     contact_id: int,
     admin_id: int | None = None,
 ) -> bool:
-    """Move contact to no-reply and start 48-hour timer."""
+    """Set no-reply status and start the 48-hour timer."""
 
-    contact = await get_contact(
-        pool,
-        contact_id,
-    )
-
-    if contact is None:
-        return False
-
-    old_status = contact["status"]
-
-    next_check = (
-        datetime.now().astimezone()
-        + timedelta(hours=48)
-    )
+    next_check = datetime.now(timezone.utc) + timedelta(hours=48)
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            contact = await conn.fetchrow(
+                """
+                SELECT status
+                FROM contacts
+                WHERE id = $1
+                FOR UPDATE;
+                """,
+                contact_id,
+            )
+
+            if contact is None:
+                return False
+
+            old_status = contact["status"]
 
             await conn.execute(
                 """
@@ -518,23 +601,19 @@ async def set_no_reply(
                 """
                 INSERT INTO actions (
                     contact_id,
-                    telegram_id,
                     admin_id,
                     action,
                     old_status,
                     new_status,
-                    note,
-                    created_at
+                    note
                 )
                 VALUES (
                     $1,
-                    NULL,
                     $2,
                     'no_reply_48h',
                     $3,
                     $4,
-                    '48-hour timer started',
-                    now()
+                    '48-hour timer started'
                 );
                 """,
                 contact_id,
@@ -551,108 +630,67 @@ async def return_expired_no_reply(
 ) -> int:
     """Return expired no-reply contacts to the new queue."""
 
-    rows = await pool.fetch(
-        """
-        UPDATE contacts
-        SET
-            status = $1,
-            next_check_at = NULL,
-            last_contact_at = NULL,
-            claimed_by = NULL,
-            claimed_at = NULL,
-            updated_at = now()
-        WHERE status = $2
-          AND next_check_at IS NOT NULL
-          AND next_check_at <= now()
-        RETURNING id;
-        """,
-        STATUS_NEW,
-        STATUS_NO_REPLY,
-    )
-
-    for row in rows:
-        await _log_action(
-            pool,
-            row["id"],
-            None,
-            "timer_expired",
-            STATUS_NO_REPLY,
-            STATUS_NEW,
-            "48-hour timer expired",
-        )
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            rows = await conn.fetch(
+                """
+                WITH expired AS (
+                    UPDATE contacts
+                    SET
+                        status = $1,
+                        next_check_at = NULL,
+                        last_contact_at = NULL,
+                        claimed_by = NULL,
+                        claimed_at = NULL,
+                        updated_at = now()
+                    WHERE status = $2
+                      AND next_check_at IS NOT NULL
+                      AND next_check_at <= now()
+                    RETURNING id
+                )
+                INSERT INTO actions (
+                    contact_id,
+                    admin_id,
+                    action,
+                    old_status,
+                    new_status,
+                    note
+                )
+                SELECT
+                    id,
+                    NULL,
+                    'timer_expired',
+                    $2,
+                    $1,
+                    '48-hour timer expired'
+                FROM expired
+                RETURNING contact_id;
+                """,
+                STATUS_NEW,
+                STATUS_NO_REPLY,
+            )
 
     return len(rows)
 
 
-# =========================
-# NOT WORKING
-# =========================
+# ==================================================
+# NOT WORKING / RETURN
+# ==================================================
 
 async def set_not_working(
     pool: asyncpg.Pool,
     contact_id: int,
     admin_id: int | None = None,
 ) -> bool:
-    """Move contact to not-working status."""
+    """Move a contact to not-working status."""
 
-    contact = await get_contact(
+    return await update_status(
         pool,
         contact_id,
+        STATUS_NOT_WORKING,
+        admin_id,
+        "Marked as not working",
     )
-
-    if contact is None:
-        return False
-
-    old_status = contact["status"]
-
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-
-            await conn.execute(
-                """
-                UPDATE contacts
-                SET
-                    status = $1,
-                    claimed_by = NULL,
-                    claimed_at = NULL,
-                    next_check_at = NULL,
-                    updated_at = now()
-                WHERE id = $2;
-                """,
-                STATUS_NOT_WORKING,
-                contact_id,
-            )
-
-            await conn.execute(
-                """
-                INSERT INTO actions (
-                    contact_id,
-                    telegram_id,
-                    admin_id,
-                    action,
-                    old_status,
-                    new_status,
-                    note,
-                    created_at
-                )
-                VALUES (
-                    $1,
-                    NULL,
-                    $2,
-                    'status_change',
-                    $3,
-                    $4,
-                    'Marked as not working',
-                    now()
-                );
-                """,
-                contact_id,
-                admin_id,
-                old_status,
-                STATUS_NOT_WORKING,
-            )
-
-    return True
 
 
 async def return_to_new(
@@ -660,23 +698,27 @@ async def return_to_new(
     contact_id: int,
     admin_id: int | None = None,
 ) -> bool:
-    """Return a not-working contact to new."""
-
-    contact = await get_contact(
-        pool,
-        contact_id,
-    )
-
-    if contact is None:
-        return False
-
-    old_status = contact["status"]
-
-    if old_status != STATUS_NOT_WORKING:
-        return False
+    """Return a not-working contact to the new queue."""
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            contact = await conn.fetchrow(
+                """
+                SELECT status
+                FROM contacts
+                WHERE id = $1
+                FOR UPDATE;
+                """,
+                contact_id,
+            )
+
+            if contact is None:
+                return False
+
+            old_status = contact["status"]
+
+            if old_status != STATUS_NOT_WORKING:
+                return False
 
             await conn.execute(
                 """
@@ -697,23 +739,19 @@ async def return_to_new(
                 """
                 INSERT INTO actions (
                     contact_id,
-                    telegram_id,
                     admin_id,
                     action,
                     old_status,
                     new_status,
-                    note,
-                    created_at
+                    note
                 )
                 VALUES (
                     $1,
-                    NULL,
                     $2,
                     'status_change',
                     $3,
                     $4,
-                    'Returned to new queue',
-                    now()
+                    'Returned to new queue'
                 );
                 """,
                 contact_id,
@@ -725,9 +763,9 @@ async def return_to_new(
     return True
 
 
-# =========================
+# ==================================================
 # AGE
-# =========================
+# ==================================================
 
 async def set_age(
     pool: asyncpg.Pool,
@@ -737,34 +775,40 @@ async def set_age(
 ) -> bool:
     """Save contact age."""
 
-    if age < 0 or age > 120:
+    if age < 1 or age > 120:
         return False
 
-    result = await pool.execute(
-        """
-        UPDATE contacts
-        SET
-            age = $1,
-            updated_at = now()
-        WHERE id = $2;
-        """,
-        age,
-        contact_id,
-    )
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            result = await conn.execute(
+                """
+                UPDATE contacts
+                SET age = $1, updated_at = now()
+                WHERE id = $2;
+                """,
+                age,
+                contact_id,
+            )
 
-    if result.endswith("1"):
+            if not result.endswith("1"):
+                return False
 
-        await _log_action(
-            pool,
-            contact_id,
-            admin_id,
-            "age_set",
-            note=f"Age: {age}",
-        )
+            await conn.execute(
+                """
+                INSERT INTO actions (
+                    contact_id,
+                    admin_id,
+                    action,
+                    note
+                )
+                VALUES ($1, $2, 'age_set', $3);
+                """,
+                contact_id,
+                admin_id,
+                f"Age: {age}",
+            )
 
-        return True
-
-    return False
+    return True
 
 
 async def set_age_and_status(
@@ -774,31 +818,39 @@ async def set_age_and_status(
     status: str,
     admin_id: int | None = None,
 ) -> bool:
-    """Save age and status together."""
+    """Save age, status and timer together."""
 
-    if age < 0 or age > 120:
+    if age < 1 or age > 120:
         return False
 
-    contact = await get_contact(
-        pool,
-        contact_id,
+    if status not in {
+        STATUS_UNDER_16,
+        STATUS_NO_REPLY,
+    }:
+        return False
+
+    next_check = (
+        datetime.now(timezone.utc) + timedelta(hours=48)
+        if status == STATUS_NO_REPLY
+        else None
     )
-
-    if contact is None:
-        return False
-
-    old_status = contact["status"]
-
-    next_check = None
-
-    if status == STATUS_NO_REPLY:
-        next_check = (
-            datetime.now().astimezone()
-            + timedelta(hours=48)
-        )
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            contact = await conn.fetchrow(
+                """
+                SELECT status
+                FROM contacts
+                WHERE id = $1
+                FOR UPDATE;
+                """,
+                contact_id,
+            )
+
+            if contact is None:
+                return False
+
+            old_status = contact["status"]
 
             await conn.execute(
                 """
@@ -808,8 +860,7 @@ async def set_age_and_status(
                     status = $2,
                     next_check_at = $3,
                     last_contact_at = CASE
-                        WHEN $2 = 'no_reply'
-                        THEN now()
+                        WHEN $2 = 'no_reply' THEN now()
                         ELSE last_contact_at
                     END,
                     claimed_by = NULL,
@@ -827,23 +878,19 @@ async def set_age_and_status(
                 """
                 INSERT INTO actions (
                     contact_id,
-                    telegram_id,
                     admin_id,
                     action,
                     old_status,
                     new_status,
-                    note,
-                    created_at
+                    note
                 )
                 VALUES (
                     $1,
-                    NULL,
                     $2,
                     'age_and_status',
                     $3,
                     $4,
-                    $5,
-                    now()
+                    $5
                 );
                 """,
                 contact_id,
@@ -856,20 +903,19 @@ async def set_age_and_status(
     return True
 
 
-# =========================
+# ==================================================
 # CLAIM / RELEASE
-# =========================
+# ==================================================
 
 async def claim_contact(
     pool: asyncpg.Pool,
     contact_id: int,
     admin_id: int,
 ) -> bool:
-    """Temporarily assign a contact to an admin."""
+    """Assign a contact to an administrator."""
 
     async with pool.acquire() as conn:
         async with conn.transaction():
-
             result = await conn.execute(
                 """
                 UPDATE contacts
@@ -896,18 +942,10 @@ async def claim_contact(
                 """
                 INSERT INTO actions (
                     contact_id,
-                    telegram_id,
                     admin_id,
-                    action,
-                    created_at
+                    action
                 )
-                VALUES (
-                    $1,
-                    NULL,
-                    $2,
-                    'claimed',
-                    now()
-                );
+                VALUES ($1, $2, 'claimed');
                 """,
                 contact_id,
                 admin_id,
@@ -921,46 +959,53 @@ async def release_contact(
     contact_id: int,
     admin_id: int,
 ) -> bool:
-    """Release a contact claimed by an admin."""
+    """Release a contact assigned to an administrator."""
 
-    result = await pool.execute(
-        """
-        UPDATE contacts
-        SET
-            claimed_by = NULL,
-            claimed_at = NULL,
-            updated_at = now()
-        WHERE id = $1
-          AND claimed_by = $2;
-        """,
-        contact_id,
-        admin_id,
-    )
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            result = await conn.execute(
+                """
+                UPDATE contacts
+                SET
+                    claimed_by = NULL,
+                    claimed_at = NULL,
+                    updated_at = now()
+                WHERE id = $1
+                  AND claimed_by = $2;
+                """,
+                contact_id,
+                admin_id,
+            )
 
-    if result.endswith("1"):
+            if not result.endswith("1"):
+                return False
 
-        await _log_action(
-            pool,
-            contact_id,
-            admin_id,
-            "released",
-        )
+            await conn.execute(
+                """
+                INSERT INTO actions (
+                    contact_id,
+                    admin_id,
+                    action
+                )
+                VALUES ($1, $2, 'released');
+                """,
+                contact_id,
+                admin_id,
+            )
 
-        return True
-
-    return False
+    return True
 
 
-# =========================
+# ==================================================
 # TIME / NOTES
-# =========================
+# ==================================================
 
 async def update_contact_time(
     pool: asyncpg.Pool,
     contact_id: int,
     next_check_at: datetime | None = None,
 ) -> bool:
-    """Save contact time and optional next check time."""
+    """Update contact follow-up time."""
 
     result = await pool.execute(
         """
@@ -1000,21 +1045,18 @@ async def add_note(
     return result.endswith("1")
 
 
-# =========================
+# ==================================================
 # STATISTICS
-# =========================
+# ==================================================
 
 async def count_contacts(
     pool: asyncpg.Pool,
 ) -> int:
-    """Return total number of contacts."""
+    """Return total contact count."""
 
     return int(
         await pool.fetchval(
-            """
-            SELECT count(*)
-            FROM contacts;
-            """
+            "SELECT count(*) FROM contacts;"
         )
     )
 
@@ -1023,7 +1065,7 @@ async def count_by_status(
     pool: asyncpg.Pool,
     status: str,
 ) -> int:
-    """Return number of contacts with a specific status."""
+    """Return contact count for a status."""
 
     return int(
         await pool.fetchval(
@@ -1041,133 +1083,88 @@ async def get_admin_statistics(
     pool: asyncpg.Pool,
     period: str = "all",
 ):
-    """Return live statistics for every admin."""
+    """Return administrator activity statistics."""
 
-    if period == "today":
+    date_filters = {
+        "today": """
+            AND a.created_at >= date_trunc('day', now())
+        """,
+        "yesterday": """
+            AND a.created_at >= date_trunc('day', now()) - interval '1 day'
+            AND a.created_at < date_trunc('day', now())
+        """,
+        "week": """
+            AND a.created_at >= now() - interval '7 days'
+        """,
+        "all": "",
+    }
 
-        date_filter = """
-            AND a.created_at >= date_trunc(
-                'day',
-                now()
-            )
-        """
-
-    elif period == "yesterday":
-
-        date_filter = """
-            AND a.created_at >= date_trunc(
-                'day',
-                now()
-            ) - interval '1 day'
-
-            AND a.created_at < date_trunc(
-                'day',
-                now()
-            )
-        """
-
-    elif period == "week":
-
-        date_filter = """
-            AND a.created_at >= now()
-            - interval '7 days'
-        """
-
-    else:
-
-        date_filter = ""
+    date_filter = date_filters.get(period, "")
 
     query = f"""
         SELECT
             a.admin_id,
+            MAX(u.username) AS username,
+            MAX(u.first_name) AS first_name,
 
-            MAX(u.username)
-                AS username,
+            COUNT(DISTINCT a.contact_id)
+                FILTER (WHERE a.action = 'claimed')
+                AS claimed_count,
 
-            MAX(u.first_name)
-                AS first_name,
+            COUNT(DISTINCT a.contact_id)
+                FILTER (WHERE a.action = 'no_reply_48h')
+                AS no_reply_count,
 
-            COUNT(
-                DISTINCT a.contact_id
-            ) FILTER (
-                WHERE a.action = 'claimed'
-            ) AS claimed_count,
-
-            COUNT(
-                DISTINCT a.contact_id
-            ) FILTER (
-                WHERE a.action = 'no_reply_48h'
-            ) AS no_reply_count,
-
-            COUNT(
-                DISTINCT a.contact_id
-            ) FILTER (
-                WHERE (
-                    a.action = 'status_change'
-                    AND a.new_status = $1
+            COUNT(DISTINCT a.contact_id)
+                FILTER (
+                    WHERE a.new_status = $1
+                      AND a.action IN ('status_change', 'age_and_status')
                 )
-                OR (
-                    a.action = 'age_and_status'
-                    AND a.new_status = $1
-                )
-            ) AS refused_count,
+                AS refused_count,
 
-            COUNT(
-                DISTINCT a.contact_id
-            ) FILTER (
-                WHERE (
-                    a.action = 'age_and_status'
-                    AND a.new_status = $2
+            COUNT(DISTINCT a.contact_id)
+                FILTER (
+                    WHERE a.new_status = $2
+                      AND a.action IN ('status_change', 'age_and_status')
                 )
-                OR (
-                    a.action = 'status_change'
-                    AND a.new_status = $2
+                AS under_16_count,
+
+            COUNT(DISTINCT a.contact_id)
+                FILTER (
+                    WHERE a.new_status = $3
+                      AND a.action = 'status_change'
                 )
-            ) AS under_16_count,
+                AS joined_count,
 
-            COUNT(
-                DISTINCT a.contact_id
-            ) FILTER (
-                WHERE
-                    a.action = 'status_change'
-                    AND a.new_status = $3
-            ) AS joined_count,
-
-            COUNT(
-                DISTINCT a.contact_id
-            ) FILTER (
-                WHERE
-                    a.action = 'status_change'
-                    AND a.new_status = $4
-            ) AS not_working_count,
-
-            COUNT(
-                DISTINCT a.contact_id
-            ) FILTER (
-                WHERE a.action IN (
-                    'claimed',
-                    'no_reply_48h',
-                    'status_change',
-                    'age_and_status'
+            COUNT(DISTINCT a.contact_id)
+                FILTER (
+                    WHERE a.new_status = $4
+                      AND a.action = 'status_change'
                 )
-            ) AS processed_count
+                AS not_working_count,
+
+            COUNT(DISTINCT a.contact_id)
+                FILTER (
+                    WHERE a.action IN (
+                        'claimed',
+                        'no_reply_48h',
+                        'status_change',
+                        'age_and_status'
+                    )
+                )
+                AS processed_count
 
         FROM actions a
 
         LEFT JOIN users u
             ON u.telegram_id = a.admin_id
 
-        WHERE
-            a.admin_id IS NOT NULL
-
+        WHERE a.admin_id IS NOT NULL
         {date_filter}
 
-        GROUP BY
-            a.admin_id
+        GROUP BY a.admin_id
 
-        ORDER BY
-            processed_count DESC,
-            a.admin_id ASC;
+        ORDER BY processed_count DESC, a.admin_id ASC;
     """
 
     return await pool.fetch(
@@ -1179,52 +1176,9 @@ async def get_admin_statistics(
     )
 
 
-# =========================
-# USERS
-# =========================
-
-async def upsert_user(
-    pool: asyncpg.Pool,
-    telegram_id: int,
-    username: str | None,
-    first_name: str | None,
-) -> bool:
-    """Insert or update a Telegram bot user."""
-
-    result = await pool.fetchrow(
-        """
-        INSERT INTO users (
-            telegram_id,
-            username,
-            first_name
-        )
-        VALUES (
-            $1,
-            $2,
-            $3
-        )
-
-        ON CONFLICT (telegram_id)
-        DO UPDATE SET
-            username = EXCLUDED.username,
-            first_name = EXCLUDED.first_name,
-            last_seen = now()
-
-        RETURNING (xmax = 0) AS is_new;
-        """,
-        telegram_id,
-        username,
-        first_name,
-    )
-
-    return bool(
-        result["is_new"]
-    )
-
-
-# =========================
+# ==================================================
 # CLOSE
-# =========================
+# ==================================================
 
 async def close_pool(
     pool: asyncpg.Pool,
@@ -1233,6 +1187,4 @@ async def close_pool(
 
     await pool.close()
 
-    logger.info(
-        "PostgreSQL pool closed."
-    )
+    logger.info("PostgreSQL connection pool closed.")
