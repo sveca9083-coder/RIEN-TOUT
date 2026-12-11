@@ -1,53 +1,88 @@
-"""Redis access layer using the async redis-py client."""
+
+"""Redis access layer for RIEN & TOUT."""
 
 import logging
 
 import redis.asyncio as redis
+from redis.exceptions import RedisError
 
 
 logger = logging.getLogger(__name__)
 
-# Keep network hiccups from blocking the update loop.
 SOCKET_TIMEOUT = 5.0
 
-# Keys / TTLs for the demo features.
 MESSAGE_COUNT_KEY = "bot:messages:{telegram_id}"
 PING_CACHE_KEY = "bot:ping"
-PING_CACHE_TTL = 10  # seconds
+PING_CACHE_TTL = 10
 
 
 async def create_client(url: str) -> redis.Redis:
-    """Open the Redis client and verify connectivity with PING. Raises on failure."""
+    """Create Redis client and verify connection."""
+
     client = redis.from_url(
         url,
         decode_responses=True,
         socket_timeout=SOCKET_TIMEOUT,
         socket_connect_timeout=SOCKET_TIMEOUT,
+        health_check_interval=30,
     )
-    await client.ping()
-    logger.info("Redis client ready.")
+
+    try:
+        await client.ping()
+    except RedisError:
+        await client.aclose()
+        logger.exception("Redis connection failed.")
+        raise
+
+    logger.info("Redis client connected.")
+
     return client
 
 
-async def increment_message_count(client: redis.Redis, telegram_id: int) -> int:
-    """Increment and return the per-user message counter."""
-    return int(await client.incr(MESSAGE_COUNT_KEY.format(telegram_id=telegram_id)))
+async def increment_message_count(
+    client: redis.Redis,
+    telegram_id: int,
+) -> int:
+    """Increment and return a user's message counter."""
+
+    key = MESSAGE_COUNT_KEY.format(telegram_id=telegram_id)
+
+    return int(await client.incr(key))
 
 
-async def get_message_count(client: redis.Redis, telegram_id: int) -> int:
-    value = await client.get(MESSAGE_COUNT_KEY.format(telegram_id=telegram_id))
+async def get_message_count(
+    client: redis.Redis,
+    telegram_id: int,
+) -> int:
+    """Get a user's message counter."""
+
+    key = MESSAGE_COUNT_KEY.format(telegram_id=telegram_id)
+
+    value = await client.get(key)
+
     return int(value) if value is not None else 0
 
 
 async def get_or_set_ping(client: redis.Redis) -> bool:
-    """Return True if a cached ping is still warm, else set it and return False."""
+    """Check whether the ping cache is active."""
+
     cached = await client.get(PING_CACHE_KEY)
+
     if cached is not None:
         return True
-    await client.set(PING_CACHE_KEY, "1", ex=PING_CACHE_TTL)
+
+    await client.set(
+        PING_CACHE_KEY,
+        "1",
+        ex=PING_CACHE_TTL,
+    )
+
     return False
 
 
 async def close_client(client: redis.Redis) -> None:
+    """Close Redis connection."""
+
     await client.aclose()
-    logger.info("Redis client closed.")
+
+    logger.info("Redis connection closed.")
